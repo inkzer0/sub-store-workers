@@ -1,4 +1,4 @@
-name: Bind Sub-Store custom domain once
+name: Verify the bound Sub-Store domain
 'on':
   push:
     branches: [dot-substore-custom-domain]
@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Attach only sub-store.confectionary.info to sub-store-ink
+      - name: Verify Sub-Store custom domain and original hostname
         env:
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -59,42 +59,28 @@ jobs:
             if (matching.length && (matching.length !== 1 || !own(matching[0]))) {
               throw Error('Hostname is already attached elsewhere. No domain change attempted.');
             }
-            if (!matching.length) {
-              for (const type of ['A', 'AAAA', 'CNAME']) {
-                const rows = await dns.resolve(hostname, type).catch(err => {
-                  if (['ENODATA','ENOTFOUND'].includes(err.code)) return [];
-                  throw Error('Could not verify existing DNS. No domain change attempted.');
-                });
-                if (rows.length) throw Error('Hostname already has a DNS record. No domain change attempted.');
-              }
-              const { result: binding } = await cf(api, 'Custom domain binding', {
-                hostname, service: worker, zone_name: zone,
-                enabled: true, previews_enabled: false
-              });
-              if (!own(binding)) throw Error('Cloudflare did not confirm the expected domain binding.');
-              console.log('Cloudflare confirmed custom domain ' + hostname + ' on ' + worker + '.');
-            } else {
-              console.log('Domain already points to the expected Worker; no update sent.');
-            }
-            const origin = 'https://' + hostname;
+            if (matching.length !== 1 || !own(matching[0])) throw Error('Expected binding is not configured.');
+            console.log('Cloudflare confirms the custom domain is still on sub-store-ink.');
             const status = '/api/utils/worker-status';
-            for (let i = 0; i < 12; i++) {
+            let verified = false;
+            for (const origin of ['https://sub-store.confectionary.info','https://sub-store-ink.neruaq.workers.dev']) {
               try {
-                const noAuth = await fetch(origin + status, { ...config, signal: AbortSignal.timeout(8000) });
-                const denied = noAuth.status === 401 && (await noAuth.json()).message === 'Unauthorized';
-                if (denied) {
-                  const auth = await fetch(origin + backendPath + status, { ...config, signal: AbortSignal.timeout(8000) });
-                  const check = auth.ok ? (await auth.json()).data : null;
-                  if (check?.kv?.bound === true && check.auth?.backendPathConfigured === true &&
-                      check.auth?.managementApiPublic === false) {
-                    console.log('Custom domain HTTPS, KV and authentication checks passed at ' + origin);
-                    return;
-                  }
-                }
-              } catch {}
-              if (i < 11) await new Promise(resolve => setTimeout(resolve, 4000));
+                const opts = { redirect: 'manual', signal: AbortSignal.timeout(10000) };
+                const pub = await fetch(origin + status, opts);
+                console.log(origin + ' unauthenticated status: ' + pub.status);
+                if (pub.status !== 401) continue;
+                const auth = await fetch(origin + backendPath + status, opts);
+                const { data } = await auth.json().catch(() => ({}));
+                const ok = auth.ok && data?.kv?.bound === true &&
+                  data?.auth?.backendPathConfigured === true && data?.auth?.managementApiPublic === false;
+                console.log(origin + ' authenticated status: ' + auth.status + ', KV and auth verified: ' + ok);
+                if (origin === 'https://sub-store.confectionary.info') verified = ok;
+              } catch (error) {
+                console.log(origin + ' check could not complete (' + (error.cause?.code || error.name) + ')');
+              }
             }
-            throw Error('Domain binding confirmed; HTTPS/authentication has not verified yet.');
+            if (!verified) throw Error('Custom hostname protected status not yet verified.');
+
           }
           run().catch(e => { console.error(e.message); process.exitCode = 1; });
           NODE
