@@ -264,3 +264,5 @@ jobs:
             throw Error('Worker was deployed but KV and authentication checks did not pass.');
           })().catch(err => { console.error(err.message); process.exitCode = 1; });
           NODE
+
+# User confirmed the backend secret was replaced; queue a fresh first-deploy run.
