@@ -1,0 +1,100 @@
+name: Bind Sub-Store custom domain once
+'on':
+  push:
+    branches: [dot-substore-custom-domain]
+    paths: ['.github/workflows/dot-substore-domain.yml']
+permissions: {}
+concurrency:
+  group: sub-store-ink-custom-domain
+  cancel-in-progress: false
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Attach only sub-store.confectionary.info to sub-store-ink
+        env:
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SUBSTORE_PATH: ${{ secrets.SUB_STORE_FRONTEND_BACKEND_PATH }}
+        run: |
+          set -eu
+          node <<'NODE'
+          const dns = require('node:dns').promises;
+          const hostname = 'sub-store.confectionary.info';
+          const zone = 'confectionary.info';
+          const worker = 'sub-store-ink';
+          const account = process.env.CF_ACCOUNT || '';
+          const token = process.env.CF_TOKEN || '';
+          const backendPath = '/' + (process.env.SUBSTORE_PATH || '').trim().replace(/^\//,'');
+          const config = { redirect: 'error' };
+          const own = d => d?.hostname === hostname && d?.service === worker && d?.zone_name === zone;
+          const api = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/workers/domains';
+          async function cf(url, operation, payload) {
+            const response = await fetch(url, {
+              ...config, signal: AbortSignal.timeout(15000),
+              method: payload ? 'PUT' : 'GET',
+              headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+              ...(payload ? { body: JSON.stringify(payload) } : {})
+            });
+            const data = await response.json().catch(() => null);
+            if (!response.ok || data?.success !== true) {
+              const errors = Array.isArray(data?.errors) ? data.errors : [];
+              const codes = errors.map(e => e.code).filter(Number.isSafeInteger).join(', ');
+              const detail = errors.map(e => typeof e.message === 'string' ? e.message.replace(/[^a-zA-Z0-9 .,_:()\-]/g, '').slice(0, 160) : '').filter(Boolean).join(' | ');
+              throw Error(operation + ' refused (HTTP ' + response.status +
+                (codes ? ', code ' + codes : '') + '). ' + detail);
+            }
+            return data;
+          }
+          async function run() {
+            if (!/^[a-f0-9]{32}$/i.test(account) || !token || !/^\/[A-Za-z0-9_-]{24,}$/.test(backendPath)) {
+              throw Error('Required deployment settings missing or invalid. No domain change attempted.');
+            }
+            const result = await cf(api + '?hostname=' + encodeURIComponent(hostname), 'Custom domain lookup');
+            if (!Array.isArray(result.result) || result.result_info?.total_pages > 1 || result.result_info?.cursor) {
+              throw Error('Could not fully verify existing custom domains. No domain change attempted.');
+            }
+            const matching = result.result.filter(d => d.hostname === hostname);
+            if (matching.length && (matching.length !== 1 || !own(matching[0]))) {
+              throw Error('Hostname is already attached elsewhere. No domain change attempted.');
+            }
+            if (!matching.length) {
+              for (const type of ['A', 'AAAA', 'CNAME']) {
+                const rows = await dns.resolve(hostname, type).catch(err => {
+                  if (['ENODATA','ENOTFOUND'].includes(err.code)) return [];
+                  throw Error('Could not verify existing DNS. No domain change attempted.');
+                });
+                if (rows.length) throw Error('Hostname already has a DNS record. No domain change attempted.');
+              }
+              const { result: binding } = await cf(api, 'Custom domain binding', {
+                hostname, service: worker, zone_name: zone,
+                enabled: true, previews_enabled: false
+              });
+              if (!own(binding)) throw Error('Cloudflare did not confirm the expected domain binding.');
+              console.log('Cloudflare confirmed custom domain ' + hostname + ' on ' + worker + '.');
+            } else {
+              console.log('Domain already points to the expected Worker; no update sent.');
+            }
+            const origin = 'https://' + hostname;
+            const status = '/api/utils/worker-status';
+            for (let i = 0; i < 12; i++) {
+              try {
+                const noAuth = await fetch(origin + status, { ...config, signal: AbortSignal.timeout(8000) });
+                const denied = noAuth.status === 401 && (await noAuth.json()).message === 'Unauthorized';
+                if (denied) {
+                  const auth = await fetch(origin + backendPath + status, { ...config, signal: AbortSignal.timeout(8000) });
+                  const check = auth.ok ? (await auth.json()).data : null;
+                  if (check?.kv?.bound === true && check.auth?.backendPathConfigured === true &&
+                      check.auth?.managementApiPublic === false) {
+                    console.log('Custom domain HTTPS, KV and authentication checks passed at ' + origin);
+                    return;
+                  }
+                }
+              } catch {}
+              if (i < 11) await new Promise(resolve => setTimeout(resolve, 4000));
+            }
+            throw Error('Domain binding confirmed; HTTPS/authentication has not verified yet.');
+          }
+          run().catch(e => { console.error(e.message); process.exitCode = 1; });
+          NODE
