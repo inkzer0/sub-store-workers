@@ -1,317 +1,212 @@
-name: Sync Upstream Sub-Store
-
-on:
-  schedule:
-    # 每天 UTC 16:00 = 北京 00:00
-    - cron: '0 16 * * *'
+name: 手动构建或部署 Sub-Store
+'on':
   workflow_dispatch:
     inputs:
-      force:
-        description: '强制部署（即使无更新）'
-        required: false
-        default: 'false'
-
+      deploy:
+        description: '勾选才部署到 Cloudflare；不勾只构建和测试'
+        type: boolean
+        default: false
+permissions:
+  contents: read
 concurrency:
-  group: sync-upstream
+  group: substore-manual
   cancel-in-progress: false
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
-  sync:
+  build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout sub-store-workers
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
+          repository: Yu9191/sub-store-workers
+          ref: bb6ee168ea111e7062fabf1595176c696df34c2a
           path: sub-store-workers
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Checkout Sub-Store (upstream)
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
           repository: sub-store-org/Sub-Store
+          ref: d0bf093c186f3573e3571ae537c5cf6683d72e61
           path: Sub-Store
-          fetch-depth: 1
-
-      - name: Get upstream version
-        id: upstream
-        working-directory: Sub-Store
-        run: |
-          SHA=$(git rev-parse HEAD)
-          VERSION=$(node -p "require('./backend/package.json').version")
-          echo "sha=$SHA" >> $GITHUB_OUTPUT
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Upstream: $VERSION ($SHA)"
-
-      - name: Read last synced version
-        id: last
-        working-directory: sub-store-workers
-        run: |
-          if [ -f .upstream-sha ]; then
-            LAST=$(cat .upstream-sha)
-          else
-            LAST="none"
-          fi
-          echo "sha=$LAST" >> $GITHUB_OUTPUT
-          echo "Last synced: $LAST"
-
-      - name: Check if update needed
-        id: check
-        run: |
-          if [ "${{ steps.upstream.outputs.sha }}" = "${{ steps.last.outputs.sha }}" ] && [ "${{ inputs.force }}" != "true" ]; then
-            echo "needed=false" >> $GITHUB_OUTPUT
-            echo "No update needed"
-          else
-            echo "needed=true" >> $GITHUB_OUTPUT
-            echo "Update needed"
-          fi
-
-      - name: Setup Node
-        if: steps.check.outputs.needed == 'true'
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: sub-store-workers/package-lock.json
-
-      - name: Enable corepack
-        if: steps.check.outputs.needed == 'true'
-        run: corepack enable
-
-      - name: Configure upstream pnpm build scripts
-        if: steps.check.outputs.needed == 'true'
-        working-directory: Sub-Store/backend
+      - name: Apply compatibility patch
+        working-directory: sub-store-workers
+        run: |
+          cat > /tmp/substore-compat.patch <<'PATCH'
+          diff --git a/src/index.js b/src/index.js
+          index d95367a..4777dfc 100644
+          --- a/src/index.js
+          +++ b/src/index.js
+          @@ -126,15 +126,14 @@ export default {
+                       //
+                       // 归一化处理 '/'、'/密码/'、'密码' 这几种会锁死部署的写法（详见
+                       // @/utils/backend-path）：归一化后为空串时按「未设置」处理，管理 API
+          -            // 公开并发出安全告警，而不是全部返回 401 且无任何入口。
+          +            // 拒绝访问，直到 Secret 正确设置。
+                       const backendPath = normalizeBackendPath(
+                           env.SUB_STORE_FRONTEND_BACKEND_PATH,
+                       );
+                       const isPublicPath = /^\/(api\/download|api\/preview|api\/sub\/flow)/.test(pathname);
+                       const isManagementApi = !isPublicPath && pathname.startsWith('/api/');
+          -            const isAuthDisabledManagementApi = !backendPath && isManagementApi;
+          -            if (isAuthDisabledManagementApi) {
+          -                console.warn(`[Security] SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is publicly accessible: ${pathname}`);
+          +            if (!backendPath && isManagementApi) {
+          +                return jsonFailure(503, 'Management access is not configured');
+                       }
+                       if (backendPath) {
+                           if (!isPublicPath && pathname.startsWith('/api/')) {
+          @@ -178,6 +177,7 @@ export default {
+           
+                       // /share/ 路由的 token 验证（与上游 Node.js 版 be_merge 行为一致）
+                       // 所有 /share/ 请求都必须携带有效 token，未分享的订阅/文件不可直接访问
+          +            let verifiedShareToken;
+                       if (pathname.startsWith('/share/')) {
+                           if (request.method.toUpperCase() !== 'GET') {
+                               return jsonFailure(405, 'Method not allowed');
+          @@ -188,11 +188,11 @@ export default {
+                               return jsonFailure(403, 'Share token is required');
+                           }
+                           const decodedPathname = decodeURIComponent(pathname);
+          -                const shareToken = consumeShareToken({
+          +                verifiedShareToken = consumeShareToken({
+                               token: tokenValue,
+                               pathname: decodedPathname,
+                           });
+          -                if (!shareToken) {
+          +                if (!verifiedShareToken) {
+                               // token 无效
+                               const settings = $.read(SETTINGS_KEY);
+                               if (settings?.appearanceSetting?.invalidShareFakeNode) {
+          @@ -209,7 +209,7 @@ export default {
+                       }
+           
+                       // 路由分发
+          -            const response = await $app.handleRequest(request);
+          +            const response = await $app.handleRequest(request, verifiedShareToken);
+           
+                       // 禁止 Cloudflare CDN/边缘节点缓存动态 API 响应
+                       // 未设置此头时，不同 URL 路径（如 /share/ 和 /download/）的响应可能被独立缓存，
+          @@ -217,10 +217,6 @@ export default {
+                       response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+                       response.headers.set('CDN-Cache-Control', 'no-store');
+           
+          -            if (isAuthDisabledManagementApi) {
+          -                response.headers.set('X-Sub-Store-Security-Warning', 'SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is public');
+          -            }
+          -
+                       // 回写 KV + 确保推送完成
+                       flushPending(ctx);
+           
+          diff --git a/src/restful/token.js b/src/restful/token.js
+          index 41a6cb5..05836f6 100644
+          --- a/src/restful/token.js
+          +++ b/src/restful/token.js
+          @@ -404,6 +404,28 @@ function consumeShareToken(query) {
+               return nextToken;
+           }
+           
+          +function consumeShareTokenForRequest(req, type) {
+          +    const query = {
+          +        token: req.query?.token,
+          +        type,
+          +        name: req.params?.name,
+          +    };
+          +    if (
+          +        req.subStoreShareToken &&
+          +        req.subStoreShareToken.token === query.token &&
+          +        req.subStoreShareToken.type === type &&
+          +        req.subStoreShareToken.name === query.name
+          +    ) {
+          +        return req.subStoreShareToken;
+          +    }
+          +
+          +    const token = consumeShareToken(query);
+          +    if (token) {
+          +        req.subStoreShareToken = token;
+          +    }
+          +    return token;
+          +}
+          +
+           function findShareToken(query) {
+               const allTokens = $.read(TOKENS_KEY) || [];
+               return (
+          @@ -426,4 +448,4 @@ function shouldArchiveDeletion(mode) {
+               );
+           }
+           
+          -export { createTokenItem, deleteTokenItem, consumeShareToken, findShareToken };
+          +export { createTokenItem, deleteTokenItem, consumeShareToken, consumeShareTokenForRequest, findShareToken };
+          diff --git a/src/vendor/express.js b/src/vendor/express.js
+          index f99ec6b..0c173ba 100644
+          --- a/src/vendor/express.js
+          +++ b/src/vendor/express.js
+          @@ -59,7 +59,7 @@ export default function express({ substore: $ }) {
+               app.start = () => {};
+           
+               /** 处理请求 */
+          -    app.handleRequest = async (request) => {
+          +    app.handleRequest = async (request, subStoreShareToken) => {
+                   // CORS 预检已在 index.js 外层处理，此处直接进入路由
+           
+                   const url = new URL(request.url);
+          @@ -105,6 +105,7 @@ export default function express({ substore: $ }) {
+                       headers,
+                       body,
+                       _parsedUrl: { pathname: path },
+          +            subStoreShareToken,
+                   };
+           
+                   // 构建 res 对象
+          PATCH
+          git apply --check /tmp/substore-compat.patch
+          git apply /tmp/substore-compat.patch
+      - name: Build and test
+        working-directory: sub-store-workers
+        run: |
+          sed -i 's@https://registry.npmmirror.com/@https://registry.npmjs.org/@g' package-lock.json
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+          test -s dist/worker.js && test -s dist/quickjs.wasm
+      - name: Deploy only when explicitly selected
+        if: inputs.deploy == true
+        working-directory: sub-store-workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SUBSTORE_KV_ID: ${{ secrets.KV_NAMESPACE_ID }}
+          SUBSTORE_PASSWORD: ${{ secrets.SUB_STORE_FRONTEND_BACKEND_PATH }}
+          SUBSTORE_WORKER_NAME: ${{ vars.SUBSTORE_WORKER_NAME }}
+          WRANGLER_SEND_METRICS: 'false'
         run: |
           node <<'NODE'
-          const fs = require('fs');
-          const file = 'pnpm-workspace.yaml';
-          const approved = ['core-js', 'esbuild', 'nodemon'];
-          let text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-          text = text.replace(/^onlyBuiltDependencies:\n(?:[ \t].*(?:\n|$))*/m, '');
-          if (!/^packages:/m.test(text)) {
-            text = `packages:\n  - .\n${text.trim() ? `\n${text.trimStart()}` : ''}`;
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const e = process.env;
+          if (!/^[a-f0-9]{32}$/i.test(e.CLOUDFLARE_ACCOUNT_ID || '') || !e.CLOUDFLARE_API_TOKEN) {
+            throw Error('Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in GitHub Actions Secrets.');
           }
-          if (!/^allowBuilds:/m.test(text)) {
-            text = `${text.replace(/\s*$/, '')}\nallowBuilds:\n`;
+          if (!/^[a-f0-9]{32}$/i.test(e.SUBSTORE_KV_ID || '')) throw Error('Set KV_NAMESPACE_ID.');
+          if (!/^\/[A-Za-z0-9_-]{24,}$/.test(e.SUBSTORE_PASSWORD || '')) {
+            throw Error('Set SUB_STORE_FRONTEND_BACKEND_PATH to / followed by 24+ random URL-safe characters.');
           }
-          for (const name of approved) {
-            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const pattern = new RegExp(`^(\\s*${escaped}\\s*:\\s*).*$`, 'm');
-            if (pattern.test(text)) {
-              text = text.replace(pattern, `$1true`);
-            } else {
-              text = text.replace(/^allowBuilds:\n/m, `allowBuilds:\n  ${name}: true\n`);
-            }
+          if (!/^sub-store-[a-z0-9-]{2,48}[a-z0-9]$/.test(e.SUBSTORE_WORKER_NAME || '')) {
+            throw Error('Set SUBSTORE_WORKER_NAME to a new Worker name beginning with sub-store-.');
           }
-          fs.writeFileSync(file, text);
+          fs.writeFileSync('wrangler.json', JSON.stringify({
+            name: e.SUBSTORE_WORKER_NAME,
+            main: 'dist/worker.js',
+            compatibility_date: '2024-09-23',
+            compatibility_flags: ['nodejs_compat'],
+            kv_namespaces: [{ binding: 'SUB_STORE_DATA', id: e.SUBSTORE_KV_ID }],
+            preview_urls: false
+          }));
+          fs.writeFileSync(path.join(e.RUNNER_TEMP, 'substore-deploy-secrets.json'),
+            JSON.stringify({ SUB_STORE_FRONTEND_BACKEND_PATH: e.SUBSTORE_PASSWORD }),
+            { mode: 0o600, flag: 'wx' });
           NODE
-          cat pnpm-workspace.yaml
-
-      - name: Install upstream deps
-        if: steps.check.outputs.needed == 'true'
-        working-directory: Sub-Store/backend
-        run: pnpm install --no-frozen-lockfile
-
-      - name: Run upstream tests
-        if: steps.check.outputs.needed == 'true'
-        working-directory: Sub-Store/backend
-        run: pnpm test
-
-      - name: Install workers deps
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        run: npm ci
-
-      - name: Run workers tests
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        run: npm test
-
-      - name: Build worker
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        run: npm run build
-
-      - name: Check worker bundle size
-        if: steps.check.outputs.needed == 'true'
-        id: size
-        working-directory: sub-store-workers
-        run: |
-          BYTES=$(stat -c %s dist/worker.js)
-          KB=$(awk "BEGIN {printf \"%.1f\", $BYTES/1024}")
-          MB=$(awk "BEGIN {printf \"%.2f\", $BYTES/1024/1024}")
-          GZIP_BYTES=$(gzip -c dist/worker.js | wc -c)
-          GZIP_KB=$(awk "BEGIN {printf \"%.1f\", $GZIP_BYTES/1024}")
-          echo "bytes=$BYTES" >> $GITHUB_OUTPUT
-          echo "kb=$KB" >> $GITHUB_OUTPUT
-          echo "mb=$MB" >> $GITHUB_OUTPUT
-          echo "gzip_kb=$GZIP_KB" >> $GITHUB_OUTPUT
-          echo "worker.js raw: ${KB} KB (${MB} MB), gzipped: ${GZIP_KB} KB"
-          # Workers 付费上限 10 MiB（gzipped），免费 3 MiB（gzipped）
-          HARD_LIMIT=$((10 * 1024 * 1024))
-          if [ "$GZIP_BYTES" -gt "$HARD_LIMIT" ]; then
-            echo "::error::Worker bundle gzipped size ${GZIP_KB} KB exceeds Cloudflare 10 MiB hard limit"
-            exit 1
-          fi
-          FREE_LIMIT=$((3 * 1024 * 1024))
-          if [ "$GZIP_BYTES" -gt "$FREE_LIMIT" ]; then
-            echo "::warning::Worker bundle gzipped size ${GZIP_KB} KB exceeds Cloudflare free tier 3 MiB limit (paid plan required)"
-          fi
-
-      - name: Generate wrangler.toml
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        run: |
-          cat > wrangler.toml <<'TOML'
-          name = "sub-store-workers"
-          main = "dist/worker.js"
-          compatibility_date = "2024-09-23"
-          compatibility_flags = ["nodejs_compat"]
-
-          [[kv_namespaces]]
-          binding = "SUB_STORE_DATA"
-          id = "__KV_ID__"
-
-          [triggers]
-          crons = ["55 15 * * *"]
-
-          [vars]
-          SCRIPT_ENGINE = "quickjs"
-          SUB_STORE_BACKEND_CUSTOM_NAME = "Workers"
-          SUB_STORE_BACKEND_CUSTOM_ICON = "https://cdn.jsdelivr.net/gh/Yu9191/sub-store-workers@main/png/cloudflare.png"
-          TOML
-          sed -i 's/^          //' wrangler.toml
-          sed -i "s/__KV_ID__/${{ secrets.KV_NAMESPACE_ID }}/" wrangler.toml
-          echo "Generated wrangler.toml:"
-          cat wrangler.toml
-
-      - name: Deploy Workers
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler deploy
-
-      - name: Prepare Pages bundle
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        run: |
-          mkdir -p pages-dist
-          cp dist/worker.js pages-dist/_worker.js
-          cp dist/quickjs.wasm pages-dist/quickjs.wasm
-
-      - name: Deploy Pages
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          npx wrangler pages deploy pages-dist \
-            --project-name "${{ secrets.PAGES_PROJECT_NAME }}" \
-            --branch main \
-            --commit-message "upstream ${{ steps.upstream.outputs.version }}" \
-            --commit-dirty=true
-
-      - name: Set Pages environment variables
-        if: steps.check.outputs.needed == 'true'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          PAGES_PROJECT_NAME: ${{ secrets.PAGES_PROJECT_NAME }}
-        run: |
-          echo "Setting SCRIPT_ENGINE=quickjs for Pages project: ${PAGES_PROJECT_NAME}"
-          RESP=$(curl -s -X PATCH \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT_NAME}" \
-            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d '{
-              "deployment_configs": {
-                "production": {
-                  "env_vars": {
-                    "SCRIPT_ENGINE": {
-                      "value": "quickjs",
-                      "type": "plain_text"
-                    }
-                  }
-                }
-              }
-            }')
-          SUCCESS=$(echo "$RESP" | jq -r '.success // false')
-          if [ "$SUCCESS" = "true" ]; then
-            echo "Pages environment variables set successfully"
-          else
-            echo "::warning::Failed to set Pages environment variables: $(echo "$RESP" | jq -r '.errors // []')"
-          fi
-
-      - name: Health check
-        if: steps.check.outputs.needed == 'true'
-        run: |
-          URL="https://sub-store-workers.${{ secrets.WORKERS_SUBDOMAIN }}.workers.dev"
-          for i in 1 2 3; do
-            sleep 10
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL/")
-            echo "Attempt $i: HTTP $CODE"
-            if [ "$CODE" = "200" ] || [ "$CODE" = "302" ] || [ "$CODE" = "404" ]; then
-              echo "Worker is alive"
-              exit 0
-            fi
-          done
-          echo "Worker health check failed"
-          exit 1
-
-      - name: Write job summary
-        if: always() && steps.check.outputs.needed == 'true'
-        run: |
-          {
-            echo "## Sub-Store Workers 同步结果"
-            echo ""
-            echo "| 项目 | 值 |"
-            echo "| --- | --- |"
-            echo "| 上游版本 | \`${{ steps.upstream.outputs.version }}\` |"
-            echo "| 上游 SHA | \`${{ steps.upstream.outputs.sha }}\` |"
-            echo "| 上次同步 SHA | \`${{ steps.last.outputs.sha }}\` |"
-            echo "| Worker 原始大小 | ${{ steps.size.outputs.kb }} KB (${{ steps.size.outputs.mb }} MB) |"
-            echo "| Worker gzip 大小 | ${{ steps.size.outputs.gzip_kb }} KB |"
-            echo ""
-            if [ "${{ steps.last.outputs.sha }}" != "none" ] && [ "${{ steps.last.outputs.sha }}" != "${{ steps.upstream.outputs.sha }}" ]; then
-              echo "**上游 diff**: https://github.com/sub-store-org/Sub-Store/compare/${{ steps.last.outputs.sha }}...${{ steps.upstream.outputs.sha }}"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Update upstream-sha marker
-        if: steps.check.outputs.needed == 'true'
-        working-directory: sub-store-workers
-        run: |
-          echo "${{ steps.upstream.outputs.sha }}" > .upstream-sha
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .upstream-sha
-          git commit -m "chore: sync upstream to ${{ steps.upstream.outputs.version }} [skip ci]" || exit 0
-          git push
-
-      - name: Bark notify success
-        if: steps.check.outputs.needed == 'true' && success() && env.BARK_KEY != ''
-        env:
-          BARK_KEY: ${{ secrets.BARK_KEY }}
-        run: |
-          TITLE=$(printf 'Sub-Store %%E5%%B7%%B2%%E6%%9B%%B4%%E6%%96%%B0' | sed 's/%%/%/g')
-          curl -s "https://api.day.app/${BARK_KEY}/Sub-Store%20${{ steps.upstream.outputs.version }}/Workers%20%2B%20Pages%20deployed"
-
-      - name: Bark notify failure
-        if: failure() && env.BARK_KEY != ''
-        env:
-          BARK_KEY: ${{ secrets.BARK_KEY }}
-          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          VER="${UPSTREAM_VERSION:-unknown}"
-          TITLE="Sub-Store%20Sync%20Failed%20${VER}"
-          BODY=$(printf '%s' "${RUN_URL}" | sed 's/:/%3A/g; s|/|%2F|g')
-          curl -s "https://api.day.app/${BARK_KEY}/${TITLE}/${BODY}"
+          trap 'rm -f "$RUNNER_TEMP/substore-deploy-secrets.json"' EXIT
+          npx --no-install wrangler deploy --config wrangler.json --secrets-file "$RUNNER_TEMP/substore-deploy-secrets.json"
