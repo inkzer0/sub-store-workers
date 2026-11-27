@@ -188,8 +188,10 @@ jobs:
           }
           if (!/^[a-f0-9]{32}$/i.test(e.SUBSTORE_KV_ID || '')) throw Error('Set KV_NAMESPACE_ID.');
           const backendPath = '/' + (e.SUBSTORE_PASSWORD || '').trim().replace(/^\//, '');
-          if (!/^\/[A-Za-z0-9_-]{24,}$/.test(backendPath)) {
-            throw Error('Set SUB_STORE_FRONTEND_BACKEND_PATH to / followed by 24+ random URL-safe characters.');
+          if (backendPath.length === 1) throw Error('Backend password preflight: missing value.');
+          if (backendPath.length < 25) throw Error('Backend password preflight: fewer than 24 characters.');
+          if (!/^\/[A-Za-z0-9_-]+$/.test(backendPath)) {
+            throw Error('Backend password preflight: contains a character outside letters, numbers, underscore and dash.');
           }
           if (!/^sub-store-[a-z0-9-]{2,48}[a-z0-9]$/.test(e.SUBSTORE_WORKER_NAME || '')) {
             throw Error('Set SUBSTORE_WORKER_NAME to a new Worker name beginning with sub-store-.');
