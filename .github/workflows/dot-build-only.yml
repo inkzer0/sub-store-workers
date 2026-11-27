@@ -1,0 +1,167 @@
+name: Sub-Store build-only verification
+'on':
+  push:
+    branches: [dot-substore-build-check]
+    paths: ['.github/workflows/dot-build-only.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Yu9191/sub-store-workers
+          ref: bb6ee168ea111e7062fabf1595176c696df34c2a
+          path: sub-store-workers
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sub-store-org/Sub-Store
+          ref: d0bf093c186f3573e3571ae537c5cf6683d72e61
+          path: Sub-Store
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply compatibility patch
+        working-directory: sub-store-workers
+        run: |
+          cat > /tmp/substore-compat.patch <<'PATCH'
+          diff --git a/src/index.js b/src/index.js
+          index d95367a..4777dfc 100644
+          --- a/src/index.js
+          +++ b/src/index.js
+          @@ -126,15 +126,14 @@ export default {
+                       //
+                       // 归一化处理 '/'、'/密码/'、'密码' 这几种会锁死部署的写法（详见
+                       // @/utils/backend-path）：归一化后为空串时按「未设置」处理，管理 API
+          -            // 公开并发出安全告警，而不是全部返回 401 且无任何入口。
+          +            // 拒绝访问，直到 Secret 正确设置。
+                       const backendPath = normalizeBackendPath(
+                           env.SUB_STORE_FRONTEND_BACKEND_PATH,
+                       );
+                       const isPublicPath = /^\/(api\/download|api\/preview|api\/sub\/flow)/.test(pathname);
+                       const isManagementApi = !isPublicPath && pathname.startsWith('/api/');
+          -            const isAuthDisabledManagementApi = !backendPath && isManagementApi;
+          -            if (isAuthDisabledManagementApi) {
+          -                console.warn(`[Security] SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is publicly accessible: ${pathname}`);
+          +            if (!backendPath && isManagementApi) {
+          +                return jsonFailure(503, 'Management access is not configured');
+                       }
+                       if (backendPath) {
+                           if (!isPublicPath && pathname.startsWith('/api/')) {
+          @@ -178,6 +177,7 @@ export default {
+           
+                       // /share/ 路由的 token 验证（与上游 Node.js 版 be_merge 行为一致）
+                       // 所有 /share/ 请求都必须携带有效 token，未分享的订阅/文件不可直接访问
+          +            let verifiedShareToken;
+                       if (pathname.startsWith('/share/')) {
+                           if (request.method.toUpperCase() !== 'GET') {
+                               return jsonFailure(405, 'Method not allowed');
+          @@ -188,11 +188,11 @@ export default {
+                               return jsonFailure(403, 'Share token is required');
+                           }
+                           const decodedPathname = decodeURIComponent(pathname);
+          -                const shareToken = consumeShareToken({
+          +                verifiedShareToken = consumeShareToken({
+                               token: tokenValue,
+                               pathname: decodedPathname,
+                           });
+          -                if (!shareToken) {
+          +                if (!verifiedShareToken) {
+                               // token 无效
+                               const settings = $.read(SETTINGS_KEY);
+                               if (settings?.appearanceSetting?.invalidShareFakeNode) {
+          @@ -209,7 +209,7 @@ export default {
+                       }
+           
+                       // 路由分发
+          -            const response = await $app.handleRequest(request);
+          +            const response = await $app.handleRequest(request, verifiedShareToken);
+           
+                       // 禁止 Cloudflare CDN/边缘节点缓存动态 API 响应
+                       // 未设置此头时，不同 URL 路径（如 /share/ 和 /download/）的响应可能被独立缓存，
+          @@ -217,10 +217,6 @@ export default {
+                       response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+                       response.headers.set('CDN-Cache-Control', 'no-store');
+           
+          -            if (isAuthDisabledManagementApi) {
+          -                response.headers.set('X-Sub-Store-Security-Warning', 'SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is public');
+          -            }
+          -
+                       // 回写 KV + 确保推送完成
+                       flushPending(ctx);
+           
+          diff --git a/src/restful/token.js b/src/restful/token.js
+          index 41a6cb5..05836f6 100644
+          --- a/src/restful/token.js
+          +++ b/src/restful/token.js
+          @@ -404,6 +404,28 @@ function consumeShareToken(query) {
+               return nextToken;
+           }
+           
+          +function consumeShareTokenForRequest(req, type) {
+          +    const query = {
+          +        token: req.query?.token,
+          +        type,
+          +        name: req.params?.name,
+          +    };
+          +    if (
+          +        req.subStoreShareToken &&
+          +        req.subStoreShareToken.token === query.token &&
+          +        req.subStoreShareToken.type === type &&
+          +        req.subStoreShareToken.name === query.name
+          +    ) {
+          +        return req.subStoreShareToken;
+          +    }
+          +
+          +    const token = consumeShareToken(query);
+          +    if (token) {
+          +        req.subStoreShareToken = token;
+          +    }
+          +    return token;
+          +}
+          +
+           function findShareToken(query) {
+               const allTokens = $.read(TOKENS_KEY) || [];
+               return (
+          @@ -426,4 +448,4 @@ function shouldArchiveDeletion(mode) {
+               );
+           }
+           
+          -export { createTokenItem, deleteTokenItem, consumeShareToken, findShareToken };
+          +export { createTokenItem, deleteTokenItem, consumeShareToken, consumeShareTokenForRequest, findShareToken };
+          diff --git a/src/vendor/express.js b/src/vendor/express.js
+          index f99ec6b..0c173ba 100644
+          --- a/src/vendor/express.js
+          +++ b/src/vendor/express.js
+          @@ -59,7 +59,7 @@ export default function express({ substore: $ }) {
+               app.start = () => {};
+           
+               /** 处理请求 */
+          -    app.handleRequest = async (request) => {
+          +    app.handleRequest = async (request, subStoreShareToken) => {
+                   // CORS 预检已在 index.js 外层处理，此处直接进入路由
+           
+                   const url = new URL(request.url);
+          @@ -105,6 +105,7 @@ export default function express({ substore: $ }) {
+                       headers,
+                       body,
+                       _parsedUrl: { pathname: path },
+          +            subStoreShareToken,
+                   };
+           
+                   // 构建 res 对象
+          PATCH
+          git apply --check /tmp/substore-compat.patch
+          git apply /tmp/substore-compat.patch
+      - name: Build and test
+        working-directory: sub-store-workers
+        run: |
+          sed -i 's@https://registry.npmmirror.com/@https://registry.npmjs.org/@g' package-lock.json
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+          test -s dist/worker.js && test -s dist/quickjs.wasm
