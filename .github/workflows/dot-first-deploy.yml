@@ -187,7 +187,8 @@ jobs:
             throw Error('Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in GitHub Actions Secrets.');
           }
           if (!/^[a-f0-9]{32}$/i.test(e.SUBSTORE_KV_ID || '')) throw Error('Set KV_NAMESPACE_ID.');
-          if (!/^\/[A-Za-z0-9_-]{24,}$/.test(e.SUBSTORE_PASSWORD || '')) {
+          const backendPath = '/' + (e.SUBSTORE_PASSWORD || '').trim().replace(/^\//, '');
+          if (!/^\/[A-Za-z0-9_-]{24,}$/.test(backendPath)) {
             throw Error('Set SUB_STORE_FRONTEND_BACKEND_PATH to / followed by 24+ random URL-safe characters.');
           }
           if (!/^sub-store-[a-z0-9-]{2,48}[a-z0-9]$/.test(e.SUBSTORE_WORKER_NAME || '')) {
@@ -203,7 +204,7 @@ jobs:
             preview_urls: false
           }));
           fs.writeFileSync(path.join(e.RUNNER_TEMP, 'substore-deploy-secrets.json'),
-            JSON.stringify({ SUB_STORE_FRONTEND_BACKEND_PATH: e.SUBSTORE_PASSWORD }),
+            JSON.stringify({ SUB_STORE_FRONTEND_BACKEND_PATH: backendPath }),
             { mode: 0o600, flag: 'wx' });
           NODE
           trap 'rm -f "$RUNNER_TEMP/substore-deploy-secrets.json"' EXIT
@@ -242,11 +243,13 @@ jobs:
             const host = hosts.find(h => h.startsWith('https://' + escapedName + '.'));
             if (!host) throw Error('Wrangler did not report the expected Worker URL.');
             const plain = '/api/utils/worker-status';
+            const { SUB_STORE_FRONTEND_BACKEND_PATH: backendPath } = JSON.parse(
+              fs.readFileSync(e.RUNNER_TEMP + '/substore-deploy-secrets.json', 'utf8'));
             for (let attempt = 0; attempt < 5; attempt++) {
               try {
                 const opts = { redirect: 'error', signal: AbortSignal.timeout(12000) };
                 const unauthed = await fetch(host + plain, opts);
-                const authed = await fetch(host + e.SUBSTORE_PASSWORD + plain, opts);
+                const authed = await fetch(host + backendPath + plain, opts);
                 const data = await authed.json();
                 if (unauthed.status !== 401 || !authed.ok || data.data?.kv?.bound !== true ||
                     data.data?.auth?.backendPathConfigured !== true ||
