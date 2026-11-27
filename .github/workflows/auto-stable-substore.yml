@@ -1,0 +1,370 @@
+name: 每小时同步 Sub-Store 正式版
+'on':
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/auto-stable-substore.yml']
+permissions:
+  contents: read
+concurrency:
+  group: substore-manual
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.repository == 'inkzer0/sub-store-workers' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      changed: ${{ steps.poll.outputs.changed }}
+      upstream: ${{ steps.poll.outputs.upstream }}
+      adapter: ${{ steps.poll.outputs.adapter }}
+      previous: ${{ steps.poll.outputs.previous }}
+      message: ${{ steps.poll.outputs.message }}
+      previous_message: ${{ steps.poll.outputs.previous_message }}
+    steps:
+      - name: Resolve both GitHub Releases and the current Worker deployment
+        id: poll
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const e = process.env;
+          const upstreamBase = { sha: 'd0bf093c186f3573e3571ae537c5cf6683d72e61', date: '2026-11-26T15:50:26.000Z' };
+          const adapterBase = { sha: 'bb6ee168ea111e7062fabf1595176c696df34c2a', date: '1970-01-01T00:00:00.000Z' };
+          const baselineVersion = '55f6f45e-4f3d-44b7-af01-d083e9bc0e15';
+          const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+          const sha = /^[a-f0-9]{40}$/;
+          async function latest(repo, optional) {
+            const response = await fetch('https://api.github.com/repos/' + repo + '/releases/latest', {
+              headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + e.GH_TOKEN },
+              redirect: 'error', signal: AbortSignal.timeout(15000)
+            });
+            if (response.status === 404 && optional) return null;
+            if (!response.ok) throw Error('Could not read releases for ' + repo + ' (HTTP ' + response.status + ').');
+            const r = await response.json();
+            if (r.draft !== false || r.prerelease !== false || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(r.tag_name || '') ||
+              !Number.isFinite(Date.parse(r.published_at))) throw Error('Invalid stable release metadata for ' + repo);
+            const ref = 'refs/tags/' + r.tag_name;
+            const lines = execFileSync('git', ['ls-remote', '--exit-code', 'https://github.com/' + repo + '.git', ref, ref + '^{}'], {
+              encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe']
+            }).trim().split('\n').map(l => l.split('\t'));
+            const id = (lines.find(l => l[1] === ref + '^{}') || lines.find(l => l[1] === ref))?.[0];
+            if (!sha.test(id || '')) throw Error('Could not resolve the release tag for ' + repo);
+            return { sha: id, date: new Date(r.published_at).toISOString(), tag: r.tag_name };
+          }
+          async function live() {
+            if (!/^[a-f0-9]{32}$/i.test(e.CLOUDFLARE_ACCOUNT_ID || '') || !e.CLOUDFLARE_API_TOKEN) throw Error('Cloudflare deployment credentials missing.');
+            const response = await fetch('https://api.cloudflare.com/client/v4/accounts/' + e.CLOUDFLARE_ACCOUNT_ID +
+              '/workers/scripts/sub-store-ink/deployments', {
+                headers: { Authorization: 'Bearer ' + e.CLOUDFLARE_API_TOKEN },
+                redirect: 'error', signal: AbortSignal.timeout(15000)
+              });
+            const body = await response.json();
+            if (!response.ok || !body.success || !Array.isArray(body.result?.deployments)) throw Error('Could not verify current Cloudflare deployment (HTTP ' + response.status + ').');
+            const d = [...body.result.deployments].sort((a,b) => Date.parse(b.created_on)-Date.parse(a.created_on))[0];
+            if (d?.versions?.length !== 1 || d.versions[0].percentage !== 100 || !uuid.test(d.versions[0].version_id)) {
+              throw Error('Expected a single live Sub-Store version; no update.');
+            }
+            const id = d.versions[0].version_id;
+            if (id === baselineVersion) return { id, upstream: upstreamBase, adapter: adapterBase };
+            const m = d.annotations?.['workers/message']?.match(/^ssauto ([a-f0-9]{40}) ([\dTZ:.\-]+) ([a-f0-9]{40}) ([\dTZ:.\-]+)$/);
+            if (!m || !Number.isFinite(Date.parse(m[2])) || !Number.isFinite(Date.parse(m[4]))) throw Error('The current version was not deployed by this workflow; no overwrite.');
+            return { id, upstream: { sha: m[1], date: m[2] }, adapter: { sha: m[3], date: m[4] } };
+          }
+          function forward(old, candidate) {
+            if (!candidate || candidate.sha === old.sha) return old;
+            if (!(Date.parse(candidate.date) > Date.parse(old.date))) throw Error('A release would move backward or has an unexpected timestamp; no update.');
+            return candidate;
+          }
+          (async () => {
+            const [official, port, old] = await Promise.all([
+              latest('sub-store-org/Sub-Store', false), latest('Yu9191/sub-store-workers', true), live()
+            ]);
+            if (old.id === baselineVersion && official.sha === upstreamBase.sha) old.upstream.date = official.date;
+            const upstream = forward(old.upstream, official);
+            const adapter = forward(old.adapter, port);
+            const changed = upstream.sha !== old.upstream.sha || adapter.sha !== old.adapter.sha;
+            const msg = 'ssauto ' + upstream.sha + ' ' + upstream.date + ' ' + adapter.sha + ' ' + adapter.date;
+            if (!/^ssauto [a-f0-9]{40} [\dTZ:.\-]+ [a-f0-9]{40} [\dTZ:.\-]+$/.test(msg)) throw Error('Unexpected resolved version state.');
+            const oldMsg = 'ssauto ' + old.upstream.sha + ' ' + old.upstream.date + ' ' + old.adapter.sha + ' ' + old.adapter.date;
+            fs.appendFileSync(e.GITHUB_OUTPUT, 'changed='+changed+'\nupstream='+upstream.sha+
+              '\nadapter='+adapter.sha+'\nprevious='+old.id+'\nmessage='+msg+'\nprevious_message='+oldMsg+'\n');
+            console.log('Sub-Store latest: ' + official.tag + '; Workers adapter: ' + (port?.tag || 'no formal release, keeping current adapter'));
+            console.log(changed ? 'New stable update found; build required.' : 'Already up to date. No Cloudflare changes.');
+          })().catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
+  build:
+    if: needs.plan.outputs.changed == 'true'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Yu9191/sub-store-workers
+          ref: ${{ needs.plan.outputs.adapter }}
+          path: sub-store-workers
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sub-store-org/Sub-Store
+          ref: ${{ needs.plan.outputs.upstream }}
+          path: Sub-Store
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply compatibility patch
+        working-directory: sub-store-workers
+        run: |
+          cat > /tmp/substore-compat.patch <<'PATCH'
+          diff --git a/src/index.js b/src/index.js
+          index d95367a..4777dfc 100644
+          --- a/src/index.js
+          +++ b/src/index.js
+          @@ -126,15 +126,14 @@ export default {
+                       //
+                       // 归一化处理 '/'、'/密码/'、'密码' 这几种会锁死部署的写法（详见
+                       // @/utils/backend-path）：归一化后为空串时按「未设置」处理，管理 API
+          -            // 公开并发出安全告警，而不是全部返回 401 且无任何入口。
+          +            // 拒绝访问，直到 Secret 正确设置。
+                       const backendPath = normalizeBackendPath(
+                           env.SUB_STORE_FRONTEND_BACKEND_PATH,
+                       );
+                       const isPublicPath = /^\/(api\/download|api\/preview|api\/sub\/flow)/.test(pathname);
+                       const isManagementApi = !isPublicPath && pathname.startsWith('/api/');
+          -            const isAuthDisabledManagementApi = !backendPath && isManagementApi;
+          -            if (isAuthDisabledManagementApi) {
+          -                console.warn(`[Security] SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is publicly accessible: ${pathname}`);
+          +            if (!backendPath && isManagementApi) {
+          +                return jsonFailure(503, 'Management access is not configured');
+                       }
+                       if (backendPath) {
+                           if (!isPublicPath && pathname.startsWith('/api/')) {
+          @@ -178,6 +177,7 @@ export default {
+           
+                       // /share/ 路由的 token 验证（与上游 Node.js 版 be_merge 行为一致）
+                       // 所有 /share/ 请求都必须携带有效 token，未分享的订阅/文件不可直接访问
+          +            let verifiedShareToken;
+                       if (pathname.startsWith('/share/')) {
+                           if (request.method.toUpperCase() !== 'GET') {
+                               return jsonFailure(405, 'Method not allowed');
+          @@ -188,11 +188,11 @@ export default {
+                               return jsonFailure(403, 'Share token is required');
+                           }
+                           const decodedPathname = decodeURIComponent(pathname);
+          -                const shareToken = consumeShareToken({
+          +                verifiedShareToken = consumeShareToken({
+                               token: tokenValue,
+                               pathname: decodedPathname,
+                           });
+          -                if (!shareToken) {
+          +                if (!verifiedShareToken) {
+                               // token 无效
+                               const settings = $.read(SETTINGS_KEY);
+                               if (settings?.appearanceSetting?.invalidShareFakeNode) {
+          @@ -209,7 +209,7 @@ export default {
+                       }
+           
+                       // 路由分发
+          -            const response = await $app.handleRequest(request);
+          +            const response = await $app.handleRequest(request, verifiedShareToken);
+           
+                       // 禁止 Cloudflare CDN/边缘节点缓存动态 API 响应
+                       // 未设置此头时，不同 URL 路径（如 /share/ 和 /download/）的响应可能被独立缓存，
+          @@ -217,10 +217,6 @@ export default {
+                       response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+                       response.headers.set('CDN-Cache-Control', 'no-store');
+           
+          -            if (isAuthDisabledManagementApi) {
+          -                response.headers.set('X-Sub-Store-Security-Warning', 'SUB_STORE_FRONTEND_BACKEND_PATH is not configured; management API is public');
+          -            }
+          -
+                       // 回写 KV + 确保推送完成
+                       flushPending(ctx);
+           
+          diff --git a/src/restful/token.js b/src/restful/token.js
+          index 41a6cb5..05836f6 100644
+          --- a/src/restful/token.js
+          +++ b/src/restful/token.js
+          @@ -404,6 +404,28 @@ function consumeShareToken(query) {
+               return nextToken;
+           }
+           
+          +function consumeShareTokenForRequest(req, type) {
+          +    const query = {
+          +        token: req.query?.token,
+          +        type,
+          +        name: req.params?.name,
+          +    };
+          +    if (
+          +        req.subStoreShareToken &&
+          +        req.subStoreShareToken.token === query.token &&
+          +        req.subStoreShareToken.type === type &&
+          +        req.subStoreShareToken.name === query.name
+          +    ) {
+          +        return req.subStoreShareToken;
+          +    }
+          +
+          +    const token = consumeShareToken(query);
+          +    if (token) {
+          +        req.subStoreShareToken = token;
+          +    }
+          +    return token;
+          +}
+          +
+           function findShareToken(query) {
+               const allTokens = $.read(TOKENS_KEY) || [];
+               return (
+          @@ -426,4 +448,4 @@ function shouldArchiveDeletion(mode) {
+               );
+           }
+           
+          -export { createTokenItem, deleteTokenItem, consumeShareToken, findShareToken };
+          +export { createTokenItem, deleteTokenItem, consumeShareToken, consumeShareTokenForRequest, findShareToken };
+          diff --git a/src/vendor/express.js b/src/vendor/express.js
+          index f99ec6b..0c173ba 100644
+          --- a/src/vendor/express.js
+          +++ b/src/vendor/express.js
+          @@ -59,7 +59,7 @@ export default function express({ substore: $ }) {
+               app.start = () => {};
+           
+               /** 处理请求 */
+          -    app.handleRequest = async (request) => {
+          +    app.handleRequest = async (request, subStoreShareToken) => {
+                   // CORS 预检已在 index.js 外层处理，此处直接进入路由
+           
+                   const url = new URL(request.url);
+          @@ -105,6 +105,7 @@ export default function express({ substore: $ }) {
+                       headers,
+                       body,
+                       _parsedUrl: { pathname: path },
+          +            subStoreShareToken,
+                   };
+           
+                   // 构建 res 对象
+          PATCH
+          git apply --check /tmp/substore-compat.patch
+          git apply /tmp/substore-compat.patch
+      - name: Build Worker (no test suite)
+        working-directory: sub-store-workers
+        run: |
+          sed -i 's@https://registry.npmmirror.com/@https://registry.npmjs.org/@g' package-lock.json
+          npm ci --no-audit --no-fund
+          npm run build
+          test -s dist/worker.js && test -s dist/quickjs.wasm
+          mkdir -p ../bundle
+          sed '/^\/\/# sourceMappingURL=/d' dist/worker.js > ../bundle/worker.js
+          cp dist/quickjs.wasm ../bundle/quickjs.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-bundle
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 1
+  deploy:
+    needs: [plan, build]
+    if: github.repository == 'inkzer0/sub-store-workers' && github.ref == 'refs/heads/main' && needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-bundle
+          path: bundle
+      - name: Stage, promote, and verify the existing Worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SUBSTORE_KV_ID: ${{ secrets.KV_NAMESPACE_ID }}
+          SUBSTORE_PASSWORD: ${{ secrets.SUB_STORE_FRONTEND_BACKEND_PATH }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          SYNC_MESSAGE: ${{ needs.plan.outputs.message }}
+          PREVIOUS_MESSAGE: ${{ needs.plan.outputs.previous_message }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const e = process.env;
+          const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+          const origin = 'https://sub-store-ink.neruaq.workers.dev';
+          const api = 'https://api.cloudflare.com/client/v4/accounts/' + e.CLOUDFLARE_ACCOUNT_ID +
+            '/workers/scripts/sub-store-ink/deployments';
+          const endpoint = '/api/utils/worker-status';
+          const secretPath = '/' + (e.SUBSTORE_PASSWORD || '').trim().replace(/^\//, '');
+          async function live(id) {
+            const response = await fetch(api, { headers: { Authorization: 'Bearer ' + e.CLOUDFLARE_API_TOKEN },
+              redirect: 'error', signal: AbortSignal.timeout(15000) });
+            const body = await response.json();
+            if (!response.ok || !body.success || !Array.isArray(body.result?.deployments)) throw Error('Could not verify current Worker version.');
+            const d = [...body.result.deployments].sort((a,b) => Date.parse(b.created_on)-Date.parse(a.created_on))[0];
+            const yes = d?.versions?.length === 1 && d.versions[0].percentage === 100 && d.versions[0].version_id === id;
+            return yes;
+          }
+          async function health() {
+            try {
+              const opts = { redirect: 'error', signal: AbortSignal.timeout(10000) };
+              const denied = await fetch(origin + endpoint, opts);
+              if (denied.status !== 401) return false;
+              const response = await fetch(origin + secretPath + endpoint, opts);
+              const { data } = await response.json();
+              return response.ok && data?.kv?.bound === true && data?.auth?.backendPathConfigured === true &&
+                data?.auth?.managementApiPublic === false;
+            } catch { return false; }
+          }
+          function wrangler(args, options = {}) {
+            return execFileSync('npx', ['--yes', 'wrangler@4.129.0', ...args, '--config', 'wrangler.json'],
+              { encoding: 'utf8', timeout: 90000, ...options });
+          }
+          async function ready(id) {
+            for (let i = 0; i < 5; i++) {
+              if (await live(id).catch(() => false) && await health()) return true;
+              if (i < 4) await new Promise(r => setTimeout(r, 3500));
+            }
+            return false;
+          }
+          (async () => {
+            if (!/^[a-f0-9]{32}$/i.test(e.CLOUDFLARE_ACCOUNT_ID || '') ||
+                !/^[a-f0-9]{32}$/i.test(e.SUBSTORE_KV_ID || '') ||
+                !e.CLOUDFLARE_API_TOKEN || !/^\/[A-Za-z0-9_-]{24,}$/.test(secretPath) ||
+                !uuid.test(e.PREVIOUS || '') || [e.SYNC_MESSAGE, e.PREVIOUS_MESSAGE].some(message =>
+                  !/^ssauto [a-f0-9]{40} [\dTZ:.\-]+ [a-f0-9]{40} [\dTZ:.\-]+$/.test(message || ''))) {
+              throw Error('Required deployment configuration is invalid.');
+            }
+            if (!(await ready(e.PREVIOUS))) throw Error('Existing version or health could not be verified; no upload attempted.');
+            if (fs.readdirSync('bundle').sort().join(',') !== 'quickjs.wasm,worker.js') throw Error('Unexpected build artifact.');
+            fs.writeFileSync('wrangler.json', JSON.stringify({
+              name: 'sub-store-ink', main: 'bundle/worker.js', compatibility_date: '2024-09-23',
+              compatibility_flags: ['nodejs_compat'], keep_vars: true,
+              kv_namespaces: [{binding:'SUB_STORE_DATA',id:e.SUBSTORE_KV_ID}]
+            }));
+            const upload = wrangler(['versions','upload','--keep-vars','--message',e.SYNC_MESSAGE],
+              {stdio:['ignore','pipe','inherit']});
+            const candidate = upload.match(/(?:Worker Version ID|Version ID):\s*([a-f0-9-]+)/i)?.[1];
+            if (!uuid.test(candidate || '') || candidate === e.PREVIOUS) throw Error('Could not verify uploaded version ID; traffic unchanged.');
+            if (!(await live(e.PREVIOUS))) throw Error('Live deployment changed while preparing the update. No traffic switch.');
+            try {
+              wrangler(['versions','deploy',candidate+'@100%','--yes','--message',e.SYNC_MESSAGE],{stdio:'inherit'});
+              if (!(await ready(candidate))) throw Error('New version did not pass live readiness.');
+              console.log('Sub-Store updated; live HTTPS, authorization and KV verified.');
+            } catch {
+              if (await live(candidate).catch(() => false)) {
+                wrangler(['versions','deploy',e.PREVIOUS+'@100%','--yes','--message',e.PREVIOUS_MESSAGE],{stdio:'inherit'});
+                if (!(await ready(e.PREVIOUS))) throw Error('Rollback was requested, but could not be verified.');
+                throw Error('New version did not verify; previous version restored.');
+              }
+              if (await live(e.PREVIOUS).catch(() => false)) throw Error('Update did not complete; previous version remains live.');
+              throw Error('Active version could not be determined; did not overwrite an unknown deployment.');
+            }
+          })().catch(error => { console.error(error.message.includes('wrangler') ? 'Cloudflare version operation failed; see step output.' : error.message); process.exitCode = 1; });
+          NODE
